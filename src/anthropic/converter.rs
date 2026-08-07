@@ -657,6 +657,33 @@ fn has_thinking_tags(content: &str) -> bool {
     content.contains("<thinking_mode>") || content.contains("<max_thinking_length>")
 }
 
+/// Collect inline system-role messages and the top-level system prompt.
+fn collect_system_content(req: &MessagesRequest) -> Result<String, ConversionError> {
+    let mut content_parts = Vec::new();
+
+    for message in &req.messages {
+        if message.role != "system" {
+            continue;
+        }
+
+        let (text, _, _) = process_message_content(&message.content)?;
+        if !text.is_empty() {
+            content_parts.push(text);
+        }
+    }
+
+    if let Some(system) = &req.system {
+        content_parts.extend(
+            system
+                .iter()
+                .map(|message| message.text.clone())
+                .filter(|text| !text.is_empty()),
+        );
+    }
+
+    Ok(content_parts.join("\n\n"))
+}
+
 /// 构建历史消息
 ///
 /// # Arguments
@@ -672,35 +699,28 @@ fn build_history(req: &MessagesRequest, messages: &[super::types::Message], mode
     let thinking_prefix = generate_thinking_prefix(req);
 
     // 1. 处理系统消息
-    if let Some(ref system) = req.system {
-        let system_content: String = system
-            .iter()
-            .map(|s| s.text.clone())
-            .collect::<Vec<_>>()
-            .join("\n");
+    let system_content = collect_system_content(req)?;
+    if !system_content.is_empty() {
+        // 追加分块写入策略到系统消息
+        let system_content = format!("{}\n{}", system_content, SYSTEM_CHUNKED_POLICY);
 
-        if !system_content.is_empty() {
-            // 追加分块写入策略到系统消息
-            let system_content = format!("{}\n{}", system_content, SYSTEM_CHUNKED_POLICY);
-
-            // 注入thinking标签到系统消息最前面（如果需要且不存在）
-            let final_content = if let Some(ref prefix) = thinking_prefix {
-                if !has_thinking_tags(&system_content) {
-                    format!("{}\n{}", prefix, system_content)
-                } else {
-                    system_content
-                }
+        // 注入thinking标签到系统消息最前面（如果需要且不存在）
+        let final_content = if let Some(ref prefix) = thinking_prefix {
+            if !has_thinking_tags(&system_content) {
+                format!("{}\n{}", prefix, system_content)
             } else {
                 system_content
-            };
+            }
+        } else {
+            system_content
+        };
 
-            // 系统消息作为 user + assistant 配对
-            let user_msg = HistoryUserMessage::new(final_content, model_id);
-            history.push(Message::User(user_msg));
+        // 系统消息作为 user + assistant 配对
+        let user_msg = HistoryUserMessage::new(final_content, model_id);
+        history.push(Message::User(user_msg));
 
-            let assistant_msg = HistoryAssistantMessage::new("I will follow these instructions.");
-            history.push(Message::Assistant(assistant_msg));
-        }
+        let assistant_msg = HistoryAssistantMessage::new("I will follow these instructions.");
+        history.push(Message::Assistant(assistant_msg));
     } else if let Some(ref prefix) = thinking_prefix {
         // 没有系统消息但有thinking配置，插入新的系统消息
         let user_msg = HistoryUserMessage::new(prefix.clone(), model_id);
@@ -1285,12 +1305,101 @@ mod tests {
     }
 
     #[test]
+    fn test_inline_system_message_is_folded_into_system_prompt() {
+        use super::super::types::Message as AnthropicMessage;
+
+        let req = MessagesRequest {
+            model: "claude-opus-5".to_string(),
+            max_tokens: 1024,
+            messages: vec![
+                AnthropicMessage {
+                    role: "user".to_string(),
+                    content: serde_json::json!("Hello"),
+                },
+                AnthropicMessage {
+                    role: "system".to_string(),
+                    content: serde_json::json!([
+                        {"type": "text", "text": "Follow the project instructions."}
+                    ]),
+                },
+            ],
+            stream: false,
+            system: None,
+            tools: None,
+            tool_choice: None,
+            thinking: None,
+            output_config: None,
+            metadata: None,
+        };
+
+        let result = convert_request(&req).unwrap();
+        let history = &result.conversation_state.history;
+
+        assert!(matches!(history.first(), Some(Message::User(_))));
+        if let Message::User(message) = &history[0] {
+            assert!(
+                message
+                    .user_input_message
+                    .content
+                    .contains("Follow the project instructions.")
+            );
+        }
+        assert_eq!(
+            result
+                .conversation_state
+                .current_message
+                .user_input_message
+                .content,
+            "Hello"
+        );
+    }
+
+    #[test]
+    fn test_inline_and_top_level_system_messages_are_merged() {
+        use super::super::types::{
+            Message as AnthropicMessage, SystemMessage as AnthropicSystemMessage,
+        };
+
+        let req = MessagesRequest {
+            model: "claude-opus-5".to_string(),
+            max_tokens: 1024,
+            messages: vec![
+                AnthropicMessage {
+                    role: "system".to_string(),
+                    content: serde_json::json!("Inline system"),
+                },
+                AnthropicMessage {
+                    role: "user".to_string(),
+                    content: serde_json::json!("Hello"),
+                },
+            ],
+            stream: false,
+            system: Some(vec![AnthropicSystemMessage {
+                text: "Top-level system".to_string(),
+            }]),
+            tools: None,
+            tool_choice: None,
+            thinking: None,
+            output_config: None,
+            metadata: None,
+        };
+
+        let result = convert_request(&req).unwrap();
+        if let Message::User(message) = &result.conversation_state.history[0] {
+            let content = &message.user_input_message.content;
+            assert!(content.contains("Inline system\n\nTop-level system"));
+        } else {
+            panic!("system prompt should be represented as a user history message");
+        }
+    }
+
+    #[test]
     fn test_history_tools_added_to_tools_list() {
         use super::super::types::Message as AnthropicMessage;
 
         // 创建一个请求，历史中有工具使用，但 tools 列表为空
         let req = MessagesRequest {
-            model: "claude-sonnet-4".to_string(),
+            model: "claude-sonnet-4-6".to_string(),
             max_tokens: 1024,
             messages: vec![
                 AnthropicMessage {
